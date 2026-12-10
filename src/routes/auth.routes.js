@@ -2,17 +2,86 @@ const express = require('express');
 const bcrypt = require('bcrypt');
 const pool = require('../db');
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const authMiddleware = require('../middleware/auth.middleware');
+const {
+  isEmailConfigured,
+  sendVerificationCode,
+} = require('../services/email.service');
 const router = express.Router();
 const { rateLimit } = require('express-rate-limit');
 
-// Register a new user account
-router.post('/register', async (req, res) => {
+const registerLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many registration attempts. Please try again later.' },
+});
+
+const resendVerificationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many code requests. Please try again later.' },
+});
+
+const verifyEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many verification attempts. Please try again later.' },
+});
+
+const CODE_COOLDOWN_SECONDS = 60;
+const CODE_MAX_ATTEMPTS = 5;
+
+function normalizeEmail(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+function createVerificationCodeHash(email, code) {
+  if (!process.env.JWT_SECRET) {
+    throw new Error('JWT_SECRET is not configured.');
+  }
+
+  return crypto
+    .createHmac('sha256', process.env.JWT_SECRET)
+    .update(email + ':' + code)
+    .digest('hex');
+}
+
+async function saveVerificationCode(connection, email, codeHash) {
+  await connection.query(
+    `
+    INSERT INTO email_verification_codes
+      (email, code_hash, attempts, created_at, expires_at)
+    VALUES (?, ?, 0, UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE))
+    ON DUPLICATE KEY UPDATE
+      code_hash = ?,
+      attempts = 0,
+      created_at = UTC_TIMESTAMP(),
+      expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE)
+    `,
+    [email, codeHash, codeHash]
+  );
+}
+
+const invalidVerificationResponse = {
+  message: 'The verification code is invalid or has expired.',
+};
+
+// Register a new account and send its email verification code.
+router.post('/register', registerLimiter, async (req, res) => {
+  let connection;
+
   try {
     const { username, email, password } = req.body;
+    const normalizedEmail = normalizeEmail(email);
 
-
-    if (!username || !email || !password) {
+    if (!username || !normalizedEmail || !password) {
       return res.status(400).json({
         message: 'Username, email and password are required',
       });
@@ -26,7 +95,7 @@ router.post('/register', async (req, res) => {
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-    if (!emailRegex.test(email.trim())) {
+    if (!emailRegex.test(normalizedEmail)) {
       return res.status(400).json({
         message: 'Invalid email address',
       });
@@ -44,36 +113,272 @@ router.post('/register', async (req, res) => {
       });
     }
 
-    // Hash the password before storing it in the database
-    const hashedPassword = await bcrypt.hash(password, 10);
+    if (!isEmailConfigured()) {
+      return res.status(503).json({
+        message: 'Email verification is not configured yet. Please try again later.',
+      });
+    }
 
-    const [result] = await pool.query(
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = createVerificationCodeHash(normalizedEmail, code);
+
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    await connection.query(
       `
       INSERT INTO users
-      (username, email, password_hash)
-      VALUES (?, ?, ?)
+        (username, email, password_hash, email_verified_at)
+      VALUES (?, ?, ?, NULL)
       `,
-      [username.trim(), email.trim().toLowerCase(), hashedPassword]
+      [username.trim(), normalizedEmail, hashedPassword]
     );
 
-    res.status(201).json({
-      message: 'User created successfully',
-      userId: result.insertId,
-    });
+    await saveVerificationCode(connection, normalizedEmail, codeHash);
+    await connection.commit();
 
-  } catch (error) {
-  if (error.code === 'ER_DUP_ENTRY') {
-    return res.status(409).json({
-      message: 'Username or email already exists',
+    let emailSent = true;
+
+    try {
+      await sendVerificationCode(normalizedEmail, code);
+    } catch (error) {
+      emailSent = false;
+      console.error('Registration verification email failed:', error.message);
+      await connection
+        .query(
+          'DELETE FROM email_verification_codes WHERE email = ? AND code_hash = ?',
+          [normalizedEmail, codeHash]
+        )
+        .catch(() => {});
+    }
+
+    res.status(201).json({
+      message: emailSent
+        ? 'Account created. Check your email for the verification code.'
+        : 'Account created, but the verification email could not be sent. Request a new code.',
+      requiresEmailVerification: true,
+      email: normalizedEmail,
+      emailSent,
     });
+  } catch (error) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+    }
+
+    if (error.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({
+        message: 'Username or email already exists',
+      });
+    }
+
+    console.error('Registration error:', error.message);
+
+    return res.status(500).json({
+      message: 'Registration failed',
+    });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+// Resend a code without revealing whether an email address has an account.
+router.post(
+  '/resend-verification',
+  resendVerificationLimiter,
+  async (req, res) => {
+    const email = normalizeEmail(req.body.email);
+
+    if (!email) {
+      return res.status(400).json({ message: 'Email is required.' });
+    }
+
+    if (!isEmailConfigured()) {
+      return res.status(503).json({
+        message: 'Email verification is not configured yet. Please try again later.',
+      });
+    }
+
+    let connection;
+
+    try {
+      const [users] = await pool.query(
+        'SELECT id, email_verified_at FROM users WHERE email = ?',
+        [email]
+      );
+
+      if (users.length === 0 || users[0].email_verified_at) {
+        return res.json({
+          message: 'If this account needs verification, a code has been sent.',
+        });
+      }
+
+      const [codes] = await pool.query(
+        `
+        SELECT TIMESTAMPDIFF(SECOND, created_at, UTC_TIMESTAMP()) AS age_seconds
+        FROM email_verification_codes
+        WHERE email = ?
+        `,
+        [email]
+      );
+
+      if (codes.length > 0 && Number(codes[0].age_seconds) < CODE_COOLDOWN_SECONDS) {
+        return res.status(429).json({
+          message: 'Please wait a minute before requesting another code.',
+        });
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      const codeHash = createVerificationCodeHash(email, code);
+
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+      await saveVerificationCode(connection, email, codeHash);
+      await connection.commit();
+
+      try {
+        await sendVerificationCode(email, code);
+      } catch (error) {
+        console.error('Resend verification delivery failed:', error.message);
+        await pool
+          .query(
+            'DELETE FROM email_verification_codes WHERE email = ? AND code_hash = ?',
+            [email, codeHash]
+          )
+          .catch(() => {});
+        return res.status(502).json({
+          message: 'The verification email could not be sent. Please try again later.',
+        });
+      }
+
+      return res.json({
+        message: 'If this account needs verification, a code has been sent.',
+      });
+    } catch (error) {
+      if (connection) {
+        await connection.rollback().catch(() => {});
+      }
+
+      console.error('Resend verification error:', error.message);
+
+      return res.status(500).json({
+        message: 'Could not resend the verification code.',
+      });
+    } finally {
+      if (connection) connection.release();
+    }
+  }
+);
+
+// Verify the code and mark the account's email address as confirmed.
+router.post('/verify-email', verifyEmailLimiter, async (req, res) => {
+  const email = normalizeEmail(req.body.email);
+  const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+
+  if (!email || !/^\d{6}$/.test(code)) {
+    return res.status(400).json(invalidVerificationResponse);
   }
 
-  console.error('Registration error:', error);
+  let connection;
 
-return res.status(500).json({
-  message: 'Registration failed',
-});
-}
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [users] = await connection.query(
+      'SELECT id, email_verified_at FROM users WHERE email = ? FOR UPDATE',
+      [email]
+    );
+
+    if (users.length === 0) {
+      await connection.rollback();
+      return res.status(400).json(invalidVerificationResponse);
+    }
+
+    if (users[0].email_verified_at) {
+      await connection.commit();
+      return res.json({ message: 'Email address is already verified.' });
+    }
+
+    const [codes] = await connection.query(
+      `
+      SELECT code_hash, attempts, expires_at > UTC_TIMESTAMP() AS is_valid
+      FROM email_verification_codes
+      WHERE email = ?
+      FOR UPDATE
+      `,
+      [email]
+    );
+
+    if (codes.length === 0) {
+      await connection.commit();
+      return res.status(400).json(invalidVerificationResponse);
+    }
+
+    const verification = codes[0];
+
+    if (Number(verification.attempts) >= CODE_MAX_ATTEMPTS) {
+      await connection.commit();
+      return res.status(429).json({
+        message: 'Too many incorrect codes. Request a new code and try again.',
+      });
+    }
+
+    if (!verification.is_valid) {
+      await connection.query(
+        'DELETE FROM email_verification_codes WHERE email = ?',
+        [email]
+      );
+      await connection.commit();
+      return res.status(400).json(invalidVerificationResponse);
+    }
+
+    const submittedHash = createVerificationCodeHash(email, code);
+    const hashesMatch = crypto.timingSafeEqual(
+      Buffer.from(verification.code_hash, 'hex'),
+      Buffer.from(submittedHash, 'hex')
+    );
+
+    if (!hashesMatch) {
+      const nextAttempts = Number(verification.attempts) + 1;
+      await connection.query(
+        'UPDATE email_verification_codes SET attempts = ? WHERE email = ?',
+        [nextAttempts, email]
+      );
+      await connection.commit();
+
+      if (nextAttempts >= CODE_MAX_ATTEMPTS) {
+        return res.status(429).json({
+          message: 'Too many incorrect codes. Request a new code and try again.',
+        });
+      }
+
+      return res.status(400).json(invalidVerificationResponse);
+    }
+
+    await connection.query(
+      'UPDATE users SET email_verified_at = UTC_TIMESTAMP() WHERE id = ?',
+      [users[0].id]
+    );
+    await connection.query(
+      'DELETE FROM email_verification_codes WHERE email = ?',
+      [email]
+    );
+    await connection.commit();
+
+    return res.json({ message: 'Email address verified successfully.' });
+  } catch (error) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+    }
+
+    console.error('Email verification error:', error.message);
+    return res.status(500).json({
+      message: 'Could not verify the email address.',
+    });
+  } finally {
+    if (connection) connection.release();
+  }
 });
 
 const loginLimiter = rateLimit({
@@ -90,8 +395,8 @@ const loginLimiter = rateLimit({
 // Authenticate user credentials and log in
 router.post('/login', loginLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
-
+    const email = normalizeEmail(req.body.email);
+    const { password } = req.body;
 
     if (!email || !password) {
       return res.status(400).json({
@@ -121,6 +426,13 @@ router.post('/login', loginLimiter, async (req, res) => {
     if (!passwordMatches) {
       return res.status(401).json({
         message: 'Invalid email or password',
+      });
+    }
+
+    if (!user.email_verified_at) {
+      return res.status(403).json({
+        code: 'EMAIL_NOT_VERIFIED',
+        message: 'Please verify your email address before signing in.',
       });
     }
 
