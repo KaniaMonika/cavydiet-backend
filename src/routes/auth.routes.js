@@ -3,6 +3,8 @@ const bcrypt = require('bcrypt');
 const pool = require('../db');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
+const fs = require('fs/promises');
+const path = require('path');
 const authMiddleware = require('../middleware/auth.middleware');
 const {
   isEmailConfigured,
@@ -10,6 +12,7 @@ const {
 } = require('../services/email.service');
 const router = express.Router();
 const { rateLimit } = require('express-rate-limit');
+const uploadDirectory = path.join(__dirname, '../uploads/piggies');
 
 const registerLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -33,6 +36,14 @@ const verifyEmailLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: 'Too many verification attempts. Please try again later.' },
+});
+
+const deleteAccountLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many account deletion attempts. Please try again later.' },
 });
 
 const CODE_COOLDOWN_SECONDS = 60;
@@ -651,6 +662,183 @@ router.put(
       return res.status(500).json({
         message: 'Failed to change username',
       });
+    }
+  }
+);
+
+// Permanently delete the authenticated account and its user-owned data.
+router.delete(
+  '/account',
+  authMiddleware,
+  deleteAccountLimiter,
+  async (req, res) => {
+    const currentPassword =
+      typeof req.body.currentPassword === 'string'
+        ? req.body.currentPassword
+        : '';
+
+    if (!currentPassword) {
+      return res.status(400).json({
+        message: 'Current password is required',
+      });
+    }
+
+    const userId = req.user.id;
+    let connection;
+    let photoUrls = [];
+
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+
+      const [users] = await connection.query(
+        `
+        SELECT id, email, password_hash
+        FROM users
+        WHERE id = ?
+        FOR UPDATE
+        `,
+        [userId]
+      );
+
+      if (users.length === 0) {
+        await connection.rollback();
+        return res.status(404).json({
+          message: 'User not found',
+        });
+      }
+
+      const user = users[0];
+      const passwordMatches = await bcrypt.compare(
+        currentPassword,
+        user.password_hash
+      );
+
+      if (!passwordMatches) {
+        await connection.rollback();
+        return res.status(401).json({
+          message: 'Current password is incorrect',
+        });
+      }
+
+      const [piggies] = await connection.query(
+        `
+        SELECT gp.photo_url
+        FROM guinea_pigs gp
+        INNER JOIN herds h ON h.id = gp.herd_id
+        WHERE h.user_id = ?
+        `,
+        [userId]
+      );
+
+      photoUrls = piggies
+        .map((piggy) => piggy.photo_url)
+        .filter(
+          (photoUrl) =>
+            typeof photoUrl === 'string' &&
+            photoUrl.startsWith('/uploads/piggies/')
+        );
+
+      // Remove child records first; the shared foods catalogue is preserved.
+      await connection.query(
+        `
+        DELETE FROM meal_items
+        WHERE meal_id IN (
+          SELECT m.id
+          FROM meals m
+          INNER JOIN herds h ON h.id = m.herd_id
+          WHERE h.user_id = ?
+        )
+        `,
+        [userId]
+      );
+
+      await connection.query(
+        `
+        DELETE FROM health_check
+        WHERE guinea_pig_id IN (
+          SELECT gp.id
+          FROM guinea_pigs gp
+          INNER JOIN herds h ON h.id = gp.herd_id
+          WHERE h.user_id = ?
+        )
+        `,
+        [userId]
+      );
+
+      await connection.query(
+        `
+        DELETE FROM meals
+        WHERE herd_id IN (
+          SELECT id
+          FROM herds
+          WHERE user_id = ?
+        )
+        `,
+        [userId]
+      );
+
+      await connection.query(
+        `
+        DELETE gp
+        FROM guinea_pigs gp
+        INNER JOIN herds h ON h.id = gp.herd_id
+        WHERE h.user_id = ?
+        `,
+        [userId]
+      );
+
+      await connection.query(
+        'DELETE FROM herds WHERE user_id = ?',
+        [userId]
+      );
+
+      await connection.query(
+        'DELETE FROM email_verification_codes WHERE email = ?',
+        [user.email]
+      );
+
+      const [deleteResult] = await connection.query(
+        'DELETE FROM users WHERE id = ?',
+        [userId]
+      );
+
+      if (deleteResult.affectedRows === 0) {
+        await connection.rollback();
+        return res.status(404).json({
+          message: 'User not found',
+        });
+      }
+
+      await connection.commit();
+
+      for (const photoUrl of photoUrls) {
+        const fileName = path.basename(photoUrl);
+
+        try {
+          await fs.unlink(path.join(uploadDirectory, fileName));
+        } catch (cleanupError) {
+          if (cleanupError.code !== 'ENOENT') {
+            console.error('Failed to remove account image:', cleanupError);
+          }
+        }
+      }
+
+      return res.json({
+        message: 'Account and associated data deleted successfully',
+      });
+    } catch (error) {
+      if (connection) {
+        await connection.rollback().catch(() => {});
+      }
+
+      console.error('Delete account error:', error);
+
+      return res.status(500).json({
+        message: 'Failed to delete account',
+      });
+    } finally {
+      if (connection) connection.release();
     }
   }
 );
