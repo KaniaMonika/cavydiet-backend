@@ -9,6 +9,7 @@ const authMiddleware = require('../middleware/auth.middleware');
 const {
   isEmailConfigured,
   sendVerificationCode,
+  sendPasswordResetCode,
 } = require('../services/email.service');
 const router = express.Router();
 const { rateLimit } = require('express-rate-limit');
@@ -38,6 +39,22 @@ const verifyEmailLimiter = rateLimit({
   message: { message: 'Too many verification attempts. Please try again later.' },
 });
 
+const forgotPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many reset requests. Please try again later.' },
+});
+
+const resetPasswordLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many reset attempts. Please try again later.' },
+});
+
 const deleteAccountLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 5,
@@ -48,6 +65,8 @@ const deleteAccountLimiter = rateLimit({
 
 const CODE_COOLDOWN_SECONDS = 60;
 const CODE_MAX_ATTEMPTS = 5;
+const PASSWORD_RESET_COOLDOWN_SECONDS = 60;
+const PASSWORD_RESET_MAX_ATTEMPTS = 5;
 
 function normalizeEmail(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -80,8 +99,39 @@ async function saveVerificationCode(connection, email, codeHash) {
   );
 }
 
+function createPasswordResetCodeHash(email, code) {
+  if (!process.env.JWT_SECRET) {
+    throw new Error('JWT_SECRET is not configured.');
+  }
+
+  return crypto
+    .createHmac('sha256', process.env.JWT_SECRET)
+    .update('password-reset:' + email + ':' + code)
+    .digest('hex');
+}
+
+async function savePasswordResetCode(connection, email, codeHash) {
+  await connection.query(
+    `
+    INSERT INTO password_reset_codes
+      (email, code_hash, attempts, created_at, expires_at)
+    VALUES (?, ?, 0, UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE))
+    ON DUPLICATE KEY UPDATE
+      code_hash = ?,
+      attempts = 0,
+      created_at = UTC_TIMESTAMP(),
+      expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 10 MINUTE)
+    `,
+    [email, codeHash, codeHash]
+  );
+}
+
 const invalidVerificationResponse = {
   message: 'The verification code is invalid or has expired.',
+};
+
+const invalidPasswordResetResponse = {
+  message: 'The reset code is invalid or has expired.',
 };
 
 // Register a new account and send its email verification code.
@@ -386,6 +436,208 @@ router.post('/verify-email', verifyEmailLimiter, async (req, res) => {
     console.error('Email verification error:', error.message);
     return res.status(500).json({
       message: 'Could not verify the email address.',
+    });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+const genericPasswordResetMessage =
+  'If an account exists for this email, a password reset code has been sent.';
+
+// Request a password reset code without revealing whether the email is registered.
+router.post('/forgot-password', forgotPasswordLimiter, async (req, res) => {
+  const email = normalizeEmail(req.body.email);
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ message: 'Enter a valid email address.' });
+  }
+
+  if (!isEmailConfigured()) {
+    return res.status(503).json({
+      message: 'Password reset is temporarily unavailable. Please try again later.',
+    });
+  }
+
+  let connection;
+
+  try {
+    const [users] = await pool.query(
+      'SELECT id FROM users WHERE email = ?',
+      [email]
+    );
+
+    if (users.length > 0) {
+      const [existingCodes] = await pool.query(
+        `
+        SELECT TIMESTAMPDIFF(SECOND, created_at, UTC_TIMESTAMP()) AS age_seconds
+        FROM password_reset_codes
+        WHERE email = ?
+        `,
+        [email]
+      );
+
+      const canSendCode =
+        existingCodes.length === 0 ||
+        Number(existingCodes[0].age_seconds) >= PASSWORD_RESET_COOLDOWN_SECONDS;
+
+      if (canSendCode) {
+        const code = String(crypto.randomInt(100000, 1000000));
+        const codeHash = createPasswordResetCodeHash(email, code);
+
+        connection = await pool.getConnection();
+        await connection.beginTransaction();
+        await savePasswordResetCode(connection, email, codeHash);
+        await connection.commit();
+
+        try {
+          await sendPasswordResetCode(email, code);
+        } catch (emailError) {
+          console.error('Password reset email failed:', emailError.message);
+          await pool
+            .query(
+              'DELETE FROM password_reset_codes WHERE email = ? AND code_hash = ?',
+              [email, codeHash]
+            )
+            .catch(() => {});
+        }
+      }
+    }
+
+    return res.json({ message: genericPasswordResetMessage });
+  } catch (error) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+    }
+
+    console.error('Forgot password error:', error.message);
+    return res.status(500).json({
+      message: 'Could not process the password reset request.',
+    });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
+// Verify the emailed code and replace the account password.
+router.post('/reset-password', resetPasswordLimiter, async (req, res) => {
+  const email = normalizeEmail(req.body.email);
+  const code = typeof req.body.code === 'string' ? req.body.code.trim() : '';
+  const newPassword =
+    typeof req.body.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(code)) {
+    return res.status(400).json(invalidPasswordResetResponse);
+  }
+
+  if (newPassword.length < 6) {
+    return res.status(400).json({
+      message: 'Password must be at least 6 characters long.',
+    });
+  }
+
+  if (!/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+    return res.status(400).json({
+      message: 'Password must contain at least one letter and one number.',
+    });
+  }
+
+  let connection;
+
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+
+    const [users] = await connection.query(
+      'SELECT id FROM users WHERE email = ? FOR UPDATE',
+      [email]
+    );
+
+    if (users.length === 0) {
+      await connection.rollback();
+      return res.status(400).json(invalidPasswordResetResponse);
+    }
+
+    const [resetCodes] = await connection.query(
+      `
+      SELECT code_hash, attempts, expires_at > UTC_TIMESTAMP() AS is_valid
+      FROM password_reset_codes
+      WHERE email = ?
+      FOR UPDATE
+      `,
+      [email]
+    );
+
+    if (resetCodes.length === 0) {
+      await connection.rollback();
+      return res.status(400).json(invalidPasswordResetResponse);
+    }
+
+    const resetCode = resetCodes[0];
+
+    if (
+      Number(resetCode.attempts) >= PASSWORD_RESET_MAX_ATTEMPTS ||
+      !resetCode.is_valid
+    ) {
+      if (!resetCode.is_valid) {
+        await connection.query(
+          'DELETE FROM password_reset_codes WHERE email = ?',
+          [email]
+        );
+        await connection.commit();
+      } else {
+        await connection.rollback();
+      }
+
+      return res.status(400).json(invalidPasswordResetResponse);
+    }
+
+    const storedHash = Buffer.from(resetCode.code_hash, 'hex');
+    const submittedHash = Buffer.from(
+      createPasswordResetCodeHash(email, code),
+      'hex'
+    );
+    const hashesMatch =
+      storedHash.length === submittedHash.length &&
+      crypto.timingSafeEqual(storedHash, submittedHash);
+
+    if (!hashesMatch) {
+      await connection.query(
+        'UPDATE password_reset_codes SET attempts = attempts + 1 WHERE email = ?',
+        [email]
+      );
+      await connection.commit();
+      return res.status(400).json(invalidPasswordResetResponse);
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+
+    await connection.query(
+      `
+      UPDATE users
+      SET password_hash = ?, password_changed_at = UTC_TIMESTAMP()
+      WHERE id = ?
+      `,
+      [passwordHash, users[0].id]
+    );
+    await connection.query(
+      'DELETE FROM password_reset_codes WHERE email = ?',
+      [email]
+    );
+
+    await connection.commit();
+
+    return res.json({
+      message: 'Password has been reset. You can now sign in with your new password.',
+    });
+  } catch (error) {
+    if (connection) {
+      await connection.rollback().catch(() => {});
+    }
+
+    console.error('Reset password error:', error.message);
+    return res.status(500).json({
+      message: 'Could not reset the password. Please try again later.',
     });
   } finally {
     if (connection) connection.release();
