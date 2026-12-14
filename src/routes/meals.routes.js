@@ -176,9 +176,17 @@ router.get('/statistics', authMiddleware, async (req, res) => {
       [herdId, userId]
     );
 
+    if (herds.length === 0) {
+      return res.status(404).json({
+        message: 'Herd not found',
+      });
+    }
+
     const [weightRows] = await pool.query(
       `
-      SELECT COALESCE(SUM(weight_g), 0) AS totalWeightG
+      SELECT
+        COALESCE(SUM(weight_g), 0) AS totalWeightG,
+        DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS periodEndDate
       FROM guinea_pigs
       WHERE herd_id = ?
       `,
@@ -186,6 +194,7 @@ router.get('/statistics', authMiddleware, async (req, res) => {
     );
 
     const totalWeightG = Number(weightRows[0].totalWeightG);
+    const periodEndDate = weightRows[0].periodEndDate;
 
     const daysBack = periodDays - 1;
 
@@ -193,7 +202,7 @@ router.get('/statistics', authMiddleware, async (req, res) => {
       `
       SELECT
         meals.id AS meal_id,
-        meals.meal_date,
+        DATE_FORMAT(meals.meal_date, '%Y-%m-%d') AS meal_date,
 
         meal_items.id AS meal_item_id,
         meal_items.amount_g,
@@ -233,25 +242,33 @@ router.get('/statistics', authMiddleware, async (req, res) => {
       mealsByDate[row.meal_date].push(row);
     });
 
-    const summaries = [];
+    const dailySummaries = Object.entries(mealsByDate).map(
+      ([date, foods]) => {
+        const summary = calculateMealSummary(foods, totalWeightG);
 
-    Object.values(mealsByDate).forEach((foods) => {
-      const summary = calculateMealSummary(
-        foods,
-        totalWeightG
-      );
+        return {
+          date: String(date).slice(0, 10),
+          vitaminC: summary.vitaminC,
+          calcium: summary.calcium,
+          calciumPhosphorusRatio: summary.calciumPhosphorusRatio,
+          vitaminCGoalMin: summary.vitaminCGoalMin,
+          vitaminCGoalMax: summary.vitaminCGoalMax,
+          calciumGoalMin: summary.calciumGoalMin,
+          calciumGoalMax: summary.calciumGoalMax,
+          hasHighOxalates: summary.hasHighOxalates,
+          allGoalsInRange: summary.allGoalsInRange,
+        };
+      }
+    );
 
-      summaries.push(summary);
-    });
-
-    const totals = summaries.reduce(
-      (acc, summary) => {
-        acc.vitaminC += summary.vitaminC;
-        acc.calcium += summary.calcium;
+    const totals = dailySummaries.reduce(
+      (acc, day) => {
+        acc.vitaminC += day.vitaminC;
+        acc.calcium += day.calcium;
         acc.calciumPhosphorusRatio +=
-          summary.calciumPhosphorusRatio;
+          day.calciumPhosphorusRatio;
 
-        if (summary.hasHighOxalates) {
+        if (day.hasHighOxalates) {
           acc.highOxalateDays += 1;
         }
 
@@ -265,43 +282,44 @@ router.get('/statistics', authMiddleware, async (req, res) => {
       }
     );
 
-    const mealsRecorded = summaries.length;
+    const daysRecorded = dailySummaries.length;
+    const balancedDays = dailySummaries.filter(
+      (day) => day.allGoalsInRange
+    ).length;
 
     const averages = {
       vitaminC:
-        mealsRecorded === 0
+        daysRecorded === 0
           ? 0
-          : Number((totals.vitaminC / mealsRecorded).toFixed(2)),
+          : Number((totals.vitaminC / daysRecorded).toFixed(2)),
 
       calcium:
-        mealsRecorded === 0
+        daysRecorded === 0
           ? 0
-          : Number((totals.calcium / mealsRecorded).toFixed(2)),
+          : Number((totals.calcium / daysRecorded).toFixed(2)),
 
       calciumPhosphorusRatio:
-        mealsRecorded === 0
+        daysRecorded === 0
           ? 0
           : Number(
               (
-                totals.calciumPhosphorusRatio / mealsRecorded
+                totals.calciumPhosphorusRatio / daysRecorded
               ).toFixed(2)
             ),
     };
 
-    if (herds.length === 0) {
-      return res.status(404).json({
-        message: 'Herd not found',
-      });
-    }
-
     return res.json({
       periodDays,
-      mealsRecorded,
+      periodEndDate,
+      daysRecorded,
+      balancedDays,
+      dailySummaries,
+      mealsRecorded: daysRecorded,
       averages,
       highOxalateDays: totals.highOxalateDays,
       recommendations: [],
     });
-    
+
 
   } catch (error) {
     return res.status(500).json({
@@ -309,7 +327,7 @@ router.get('/statistics', authMiddleware, async (req, res) => {
       error: error.message,
     });
   }
-});
+    });
 
 router.get('/day', authMiddleware, async (req, res) => {
   const userId = req.user.id;
