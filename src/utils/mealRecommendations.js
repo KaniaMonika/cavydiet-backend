@@ -22,6 +22,55 @@ function calculateDistanceFromRange(value, min, max) {
   return 0;
 }
 
+function valueMovesTowardRange(currentValue, nextValue, min, max) {
+  if (currentValue < min) {
+    return nextValue >= currentValue && nextValue <= max;
+  }
+
+  if (currentValue > max) {
+    return nextValue <= currentValue && nextValue >= min;
+  }
+
+  return nextValue >= min && nextValue <= max;
+}
+
+function doesNotWorsenAnyTarget(currentSummary, nextSummary) {
+  return (
+    valueMovesTowardRange(
+      currentSummary.vitaminC,
+      nextSummary.vitaminC,
+      currentSummary.vitaminCGoalMin,
+      currentSummary.vitaminCGoalMax
+    ) &&
+    valueMovesTowardRange(
+      currentSummary.calcium,
+      nextSummary.calcium,
+      currentSummary.calciumGoalMin,
+      currentSummary.calciumGoalMax
+    ) &&
+    valueMovesTowardRange(
+      currentSummary.calciumPhosphorusRatio,
+      nextSummary.calciumPhosphorusRatio,
+      1.3,
+      1.6
+    )
+  );
+}
+
+function sortEvaluatedMixes(evaluatedMixes) {
+  return evaluatedMixes.sort((a, b) => {
+    if (a.score !== b.score) {
+      return a.score - b.score;
+    }
+
+    if (a.summary.hasHighOxalates !== b.summary.hasHighOxalates) {
+      return a.summary.hasHighOxalates ? 1 : -1;
+    }
+
+    return a.summary.sugar - b.summary.sugar;
+  });
+}
+
 function evaluateMealMix({
   currentFoods,
   suggestedFoods,
@@ -125,22 +174,7 @@ function findTopMealMixes({
     };
   });
 
-  evaluatedMixes.sort((a, b) => {
-  if (a.score !== b.score) {
-    return a.score - b.score;
-  }
-
-  if (
-    a.summary.hasHighOxalates !==
-    b.summary.hasHighOxalates
-  ) {
-    return a.summary.hasHighOxalates ? 1 : -1;
-  }
-
-  return a.summary.sugar - b.summary.sugar;
-});
-
-  return evaluatedMixes.slice(0, limit);
+  return sortEvaluatedMixes(evaluatedMixes).slice(0, limit);
 }
 
 function generateFoodPairs(
@@ -177,7 +211,27 @@ function recommendBestFoodPair({
   totalWeightG,
 }) {
   if (!Array.isArray(availableFoods) || availableFoods.length < 2) {
-    return null;
+    return [];
+  }
+
+  const foodsAlreadyInMeal = Array.isArray(currentFoods) ? currentFoods : [];
+  const currentEvaluation = evaluateMealMix({
+    currentFoods: foodsAlreadyInMeal,
+    suggestedFoods: [],
+    totalWeightG,
+  });
+  const currentSummary = currentEvaluation.summary;
+
+  // Adding food cannot remove excess nutrients or an existing high-oxalate food.
+  // In these cases the user needs to reduce or remove existing portions first.
+  if (
+    totalWeightG <= 0 ||
+    currentEvaluation.allGoalsInRange ||
+    currentSummary.hasHighOxalates ||
+    currentSummary.vitaminC > currentSummary.vitaminCGoalMax ||
+    currentSummary.calcium > currentSummary.calciumGoalMax
+  ) {
+    return [];
   }
 
   const safeFoods = availableFoods.filter(
@@ -185,17 +239,26 @@ function recommendBestFoodPair({
   );
 
   if (safeFoods.length < 2) {
-    return null;
+    return [];
   }
 
-  const candidateMixes = generateFoodPairs(safeFoods);
+  const evaluatedMixes = generateFoodPairs(safeFoods)
+    .map((suggestedFoods) => {
+      const evaluation = evaluateMealMix({
+        currentFoods: foodsAlreadyInMeal,
+        suggestedFoods,
+        totalWeightG,
+      });
 
-  return findTopMealMixes({
-    currentFoods,
-    candidateMixes,
-    totalWeightG,
-    limit: 3,
-    });
+      return { suggestedFoods, ...evaluation };
+    })
+    .filter((candidate) =>
+      candidate.score < currentEvaluation.score &&
+      !candidate.summary.hasHighOxalates &&
+      doesNotWorsenAnyTarget(currentSummary, candidate.summary)
+    );
+
+  return sortEvaluatedMixes(evaluatedMixes).slice(0, 3);
 }
 
 module.exports = {

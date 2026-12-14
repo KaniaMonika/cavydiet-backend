@@ -683,8 +683,48 @@ const formattedRecommendations = recommendations.map(
   })
 );
 
+const currentSummary = calculateMealSummary(currentFoods, totalWeightG);
+let recommendationMessage = '';
+
+if (totalWeightG <= 0) {
+  recommendationMessage =
+    'Add the guinea pigs’ weights first so daily nutrition targets can be calculated.';
+} else if (currentSummary.hasHighOxalates) {
+  recommendationMessage =
+    'Reduce or remove the food marked high in oxalates. Adding more food cannot clear this warning.';
+} else {
+  const exceededTargets = [];
+
+  if (currentSummary.vitaminC > currentSummary.vitaminCGoalMax) {
+    exceededTargets.push('vitamin C');
+  }
+
+  if (currentSummary.calcium > currentSummary.calciumGoalMax) {
+    exceededTargets.push('calcium');
+  }
+
+  if (exceededTargets.length > 0) {
+    recommendationMessage =
+      `${exceededTargets.join(' and ')} already exceeds the target. ` +
+      'Reduce or remove an existing portion, then check recommendations again.';
+  } else if (
+    currentFoods.length === 0 &&
+    formattedRecommendations.length === 0
+  ) {
+    recommendationMessage =
+      'There are not enough suitable low-oxalate foods to create a recommendation.';
+  } else if (
+    !currentSummary.allGoalsInRange &&
+    formattedRecommendations.length === 0
+  ) {
+    recommendationMessage =
+      'No added mix can improve the current balance without pushing another target out of range. Edit or remove an existing portion, then check again.';
+  }
+}
+
 return res.json({
   recommendations: formattedRecommendations,
+  recommendationMessage,
 });
 
     } catch (error) {
