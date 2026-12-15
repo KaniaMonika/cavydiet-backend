@@ -1,8 +1,20 @@
 const authMiddleware = require('../middleware/auth.middleware');
 const express = require('express');
+const bcrypt = require('bcrypt');
 const pool = require('../db');
 
 const router = express.Router();
+const { rateLimit } = require('express-rate-limit');
+
+const deleteHerdLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    message: 'Too many herd deletion attempts. Please try again later.',
+  },
+});
 
 const fs = require('fs');
 const path = require('path');
@@ -167,11 +179,47 @@ router.get('/:id', authMiddleware, async (req, res) => {
   }
 });
 
-router.delete('/:id', authMiddleware, async (req, res) => {
+router.delete('/:id', authMiddleware, deleteHerdLimiter, async (req, res) => {
   const { id } = req.params;
   const userId = req.user.id;
+  const currentPassword =
+    typeof req.body?.currentPassword === 'string'
+      ? req.body.currentPassword
+      : '';
+
+  if (!currentPassword) {
+    return res.status(400).json({
+      message: 'Current password is required',
+    });
+  }
 
   try {
+    const [users] = await pool.query(
+      `
+      SELECT password_hash
+      FROM users
+      WHERE id = ?
+      `,
+      [userId]
+    );
+
+    if (users.length === 0) {
+      return res.status(401).json({
+        message: 'User no longer exists',
+      });
+    }
+
+    const passwordMatches = await bcrypt.compare(
+      currentPassword,
+      users[0].password_hash
+    );
+
+    if (!passwordMatches) {
+      return res.status(401).json({
+        message: 'Current password is incorrect',
+      });
+    }
+
     const [piggies] = await pool.query(
       `
       SELECT gp.photo_url
